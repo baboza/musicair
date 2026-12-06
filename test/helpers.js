@@ -1,26 +1,47 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { WebSocket } from 'ws';
 import { createMusicAirServer } from '../server/app.js';
+import { MemoryStore } from '../server/store.js';
 
 export async function startTestServer(options = {}) {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'musicair-test-'));
-  const dbPath = options.dbPath || path.join(dir, 'test.db');
+  const store = options.store || new MemoryStore();
   const app = createMusicAirServer({
-    dbPath,
+    store,
     adminPassword: options.adminPassword !== undefined ? options.adminPassword : 'test123',
+    env: options.env || {},
   });
   await app.listen(0, '127.0.0.1');
   const port = app.server.address().port;
+  const url = `http://127.0.0.1:${port}`;
+
+  async function request(path, { method = 'GET', body, headers = {} } = {}) {
+    const res = await fetch(url + path, {
+      method,
+      headers: {
+        ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...headers,
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    const text = await res.text();
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      /* non-JSON */
+    }
+    return { res, status: res.status, headers: res.headers, text, json };
+  }
 
   return {
     app,
+    store,
     port,
     dir,
-    dbPath,
-    url: `http://127.0.0.1:${port}`,
-    wsUrl: `ws://127.0.0.1:${port}/ws`,
+    url,
+    request,
     async close() {
       await app.close();
       rmSync(dir, { recursive: true, force: true });
@@ -28,69 +49,24 @@ export async function startTestServer(options = {}) {
   };
 }
 
-export async function connectAndHello(wsUrl, id, name) {
-  const ws = new WebSocket(wsUrl);
-  const queue = [];
-  const waiters = [];
-
-  ws.on('message', (data) => {
-    let msg;
-    try {
-      msg = JSON.parse(data.toString());
-    } catch {
-      return;
-    }
-    const idx = waiters.findIndex((w) => w.predicate(msg));
-    if (idx >= 0) {
-      const waiter = waiters.splice(idx, 1)[0];
-      clearTimeout(waiter.timer);
-      waiter.resolve(msg);
-    } else {
-      queue.push(msg);
-    }
+export async function joinPeer(srv, id, name) {
+  const out = await srv.request('/api/join', {
+    method: 'POST',
+    body: { peerId: id, name },
   });
+  if (out.status !== 200) {
+    throw new Error(`join failed ${out.status} ${out.text}`);
+  }
+  return { id: out.json.id, name, peers: out.json.peers, pendingSignal: out.json.pendingSignal };
+}
 
-  await new Promise((resolve, reject) => {
-    ws.once('open', resolve);
-    ws.once('error', reject);
+export async function pollPeer(srv, id, name) {
+  const out = await srv.request('/api/poll', {
+    method: 'POST',
+    body: { peerId: id, name },
   });
-  ws.send(JSON.stringify({ type: 'hello', peerId: id, deviceName: name }));
-
-  const client = {
-    ws,
-    id,
-    name,
-    queue,
-    send(obj) {
-      ws.send(JSON.stringify(obj));
-    },
-    waitFor(predicate, timeout = 3000) {
-      const idx = queue.findIndex(predicate);
-      if (idx >= 0) return Promise.resolve(queue.splice(idx, 1)[0]);
-      return new Promise((resolve, reject) => {
-        const waiter = { predicate, resolve, timer: null };
-        waiter.timer = setTimeout(() => {
-          const i = waiters.indexOf(waiter);
-          if (i >= 0) waiters.splice(i, 1);
-          reject(new Error(`Timed out after ${timeout}ms waiting for a message`));
-        }, timeout);
-        waiters.push(waiter);
-      });
-    },
-    close() {
-      return new Promise((resolve) => {
-        if (ws.readyState === WebSocket.CLOSED) {
-          resolve();
-          return;
-        }
-        ws.once('close', resolve);
-        ws.close();
-      });
-    },
-  };
-
-  client.welcome = await client.waitFor((m) => m.type === 'welcome');
-  return client;
+  if (out.status !== 200) throw new Error(`poll failed ${out.status} ${out.text}`);
+  return out.json;
 }
 
 export async function waitUntil(fn, { timeout = 3000, interval = 40 } = {}) {

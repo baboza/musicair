@@ -3,6 +3,14 @@ const password = document.getElementById('password');
 const button = document.getElementById('login-btn');
 const error = document.getElementById('login-error');
 
+// Already signed in? Skip the form.
+fetch('/api/admin/session', { headers: { Accept: 'application/json' }, cache: 'no-store' })
+  .then((res) => res.json().catch(() => ({})))
+  .then((session) => {
+    if (session && session.authed) location.replace('/admin');
+  })
+  .catch(() => {});
+
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   error.hidden = true;

@@ -2,19 +2,11 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Stats, NoopStats } from './stats.js';
-import {
-  AdminAuth,
-  COOKIE_NAME,
-  parseCookies,
-  sessionCookie,
-  clearSessionCookie,
-} from './auth.js';
-import { attachSignaling } from './signaling.js';
+import { createApi, MAX_BODY_BYTES } from './api.js';
+import { COOKIE_NAME, parseCookies } from './auth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');
-const MAX_BODY_BYTES = 8 * 1024;
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -32,7 +24,7 @@ const MIME = {
 const SECURITY_HEADERS = {
   'Content-Security-Policy':
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
-    "img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; " +
+    "img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; " +
     "object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -80,7 +72,9 @@ function sendHtmlFile(res, req, filename, status = 200, headers = {}) {
   const filePath = path.join(PUBLIC_DIR, filename);
   fs.readFile(filePath, (err, data) => {
     if (err) {
-      send(res, req, 500, 'Internal error', { 'Content-Type': 'text/plain; charset=utf-8' });
+      send(res, req, 500, 'Internal error', {
+        'Content-Type': 'text/plain; charset=utf-8',
+      });
       return;
     }
     send(res, req, status, data, {
@@ -128,29 +122,6 @@ function readJson(req) {
     });
     req.on('error', reject);
   });
-}
-
-function rangeToDays(value) {
-  const map = {
-    today: 1,
-    '1d': 1,
-    day: 1,
-    '7d': 7,
-    week: 7,
-    '30d': 30,
-    month: 30,
-  };
-  return map[String(value || '').toLowerCase()] || 7;
-}
-
-function toCsv(summary) {
-  const lines = ['date,sessions,messages,files,bytes,failed'];
-  for (const row of summary.daily) {
-    lines.push(
-      [row.date, row.sessions, row.messages, row.files, row.bytes, row.failed].join(',')
-    );
-  }
-  return `${lines.join('\n')}\n`;
 }
 
 function safeStaticPath(urlPath) {
@@ -202,22 +173,18 @@ function serveStatic(req, res, urlPath) {
   });
 }
 
-function createStatsSafe(dbPath) {
-  try {
-    return new Stats(dbPath);
-  } catch (err) {
-    console.warn(`[stats] disabled — ${err.message}`);
-    return new NoopStats();
-  }
-}
-
 export function createMusicAirServer(options = {}) {
-  const dbPath = options.dbPath || process.env.DB_PATH || path.resolve(__dirname, '..', 'data', 'musicair.db');
-  const adminPassword =
-    options.adminPassword !== undefined ? options.adminPassword : process.env.ADMIN_PASSWORD || '';
-
-  const stats = options.stats || createStatsSafe(dbPath);
-  const auth = new AdminAuth(adminPassword);
+  const env = options.env || process.env;
+  const api =
+    options.api ||
+    createApi({
+      env,
+      store: options.store,
+      stats: options.stats,
+      adminPassword: options.adminPassword,
+      iceServers: options.iceServers,
+    });
+  const { auth } = api;
   let listening = false;
   let closed = false;
 
@@ -235,15 +202,12 @@ export function createMusicAirServer(options = {}) {
       try {
         url = new URL(req.url, 'http://localhost');
       } catch {
-        send(res, req, 400, 'Bad request', { 'Content-Type': 'text/plain; charset=utf-8' });
+        send(res, req, 400, 'Bad request', {
+          'Content-Type': 'text/plain; charset=utf-8',
+        });
         return;
       }
       const pathname = url.pathname;
-
-      if (pathname === '/healthz') {
-        sendJson(res, req, 200, { ok: true }, { 'Cache-Control': 'no-store' });
-        return;
-      }
 
       if (pathname === '/admin' || pathname === '/admin/') {
         if (req.method !== 'GET' && req.method !== 'HEAD') {
@@ -251,11 +215,13 @@ export function createMusicAirServer(options = {}) {
           return;
         }
         const token = parseCookies(req.headers.cookie || '')[COOKIE_NAME];
-        if (auth.validate(token)) {
-          sendHtmlFile(res, req, 'admin.html', 200, NO_STORE);
-        } else {
-          sendHtmlFile(res, req, 'login.html', 200, NO_STORE);
+        let authed = false;
+        try {
+          authed = await auth.validate(token);
+        } catch {
+          authed = false;
         }
+        sendHtmlFile(res, req, authed ? 'admin.html' : 'login.html', 200, NO_STORE);
         return;
       }
 
@@ -264,91 +230,26 @@ export function createMusicAirServer(options = {}) {
         return;
       }
 
-      if (pathname === '/api/admin/login') {
-        if (req.method !== 'POST') {
-          sendJson(res, req, 405, { error: 'Method not allowed' }, { ...NO_STORE, Allow: 'POST' });
-          return;
+      if (pathname.startsWith('/api/') || pathname === '/healthz') {
+        let body = {};
+        if (req.method === 'POST') {
+          try {
+            body = await readJson(req);
+          } catch (err) {
+            sendJson(res, req, err.status || 400, { error: err.message }, NO_STORE);
+            return;
+          }
         }
-        const ip = clientIp(req);
-        let body;
-        try {
-          body = await readJson(req);
-        } catch (err) {
-          sendJson(res, req, err.status || 400, { error: err.message }, NO_STORE);
-          return;
-        }
-        const result = auth.login(ip, typeof body.password === 'string' ? body.password : '');
-        if (result.status === 200) {
-          sendJson(
-            res,
-            req,
-            200,
-            { ok: true },
-            { ...NO_STORE, 'Set-Cookie': sessionCookie(result.token, result.maxAge) }
-          );
-        } else {
-          const headers = { ...NO_STORE };
-          if (result.retryAfter) headers['Retry-After'] = String(result.retryAfter);
-          sendJson(res, req, result.status, { error: result.error }, headers);
-        }
-        return;
-      }
-
-      if (pathname === '/api/admin/logout') {
-        if (req.method !== 'POST') {
-          sendJson(res, req, 405, { error: 'Method not allowed' }, { ...NO_STORE, Allow: 'POST' });
-          return;
-        }
-        const token = parseCookies(req.headers.cookie || '')[COOKIE_NAME];
-        auth.logout(token);
-        sendJson(res, req, 200, { ok: true }, { ...NO_STORE, 'Set-Cookie': clearSessionCookie() });
-        return;
-      }
-
-      if (pathname === '/api/admin/session') {
-        const token = parseCookies(req.headers.cookie || '')[COOKIE_NAME];
-        sendJson(res, req, 200, { authed: auth.validate(token) }, NO_STORE);
-        return;
-      }
-
-      if (pathname === '/api/admin/stats') {
-        const token = parseCookies(req.headers.cookie || '')[COOKIE_NAME];
-        if (!auth.validate(token)) {
-          sendJson(res, req, 401, { error: 'Authentication required.' }, NO_STORE);
-          return;
-        }
-        const days = rangeToDays(url.searchParams.get('range'));
-        try {
-          const summary = stats.summary(days);
-          sendJson(res, req, 200, summary, NO_STORE);
-        } catch (err) {
-          sendJson(res, req, 503, { error: 'Stats are temporarily unavailable.' }, NO_STORE);
-        }
-        return;
-      }
-
-      if (pathname === '/api/admin/export.csv') {
-        const token = parseCookies(req.headers.cookie || '')[COOKIE_NAME];
-        if (!auth.validate(token)) {
-          sendJson(res, req, 401, { error: 'Authentication required.' }, NO_STORE);
-          return;
-        }
-        const days = rangeToDays(url.searchParams.get('range'));
-        try {
-          const summary = stats.summary(days);
-          send(res, req, 200, toCsv(summary), {
-            'Content-Type': 'text/csv; charset=utf-8',
-            'Content-Disposition': `attachment; filename="musicair-stats-${summary.endDate}.csv"`,
-            ...NO_STORE,
-          });
-        } catch {
-          sendJson(res, req, 503, { error: 'Stats are temporarily unavailable.' }, NO_STORE);
-        }
-        return;
-      }
-
-      if (pathname.startsWith('/api/')) {
-        sendJson(res, req, 404, { error: 'Not found' }, NO_STORE);
+        const result = await api.handle({
+          method: req.method,
+          pathname,
+          query: url.searchParams,
+          headers: req.headers,
+          body,
+          ip: clientIp(req),
+          secure: false,
+        });
+        send(res, req, result.status, result.body, result.headers);
         return;
       }
 
@@ -363,20 +264,21 @@ export function createMusicAirServer(options = {}) {
       serveStatic(req, res, pathname);
     } catch (err) {
       if (!res.headersSent) {
-        send(res, req, 500, 'Internal error', { 'Content-Type': 'text/plain; charset=utf-8' });
+        send(res, req, 500, 'Internal error', {
+          'Content-Type': 'text/plain; charset=utf-8',
+        });
       } else {
         res.destroy();
       }
     }
   });
 
-  const signaling = attachSignaling(server, { stats });
-
   return {
     server,
-    stats,
-    auth,
-    signaling,
+    api,
+    stats: api.stats,
+    auth: api.auth,
+    store: api.store,
     get listening() {
       return listening;
     },
@@ -393,13 +295,11 @@ export function createMusicAirServer(options = {}) {
     async close() {
       if (closed) return;
       closed = true;
-      signaling.close();
       if (listening) {
         await new Promise((resolve) => server.close(resolve));
         listening = false;
       }
-      stats.close();
-      auth.destroy();
+      await api.close();
     },
   };
 }

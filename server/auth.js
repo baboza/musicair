@@ -1,55 +1,58 @@
 import crypto from 'node:crypto';
+import { failureKey, hashIp, sessionKey } from './store.js';
 
 export const COOKIE_NAME = 'ma_admin';
 export const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+export const SESSION_TTL_SECONDS = Math.floor(SESSION_TTL_MS / 1000);
 export const MAX_FAILURES = 5;
 export const FAILURE_WINDOW_MS = 10 * 60 * 1000;
-export const BLOCK_MS = 10 * 60 * 1000;
+export const FAILURE_WINDOW_SECONDS = Math.floor(FAILURE_WINDOW_MS / 1000);
 
+/**
+ * Password check, Redis-backed cookie sessions and a per-IP failure window.
+ * The IP itself is never stored: only a short SHA-256 hash with a 10 minute TTL.
+ * Failure counting uses atomic INCR when a store supports it (Memory/Redis).
+ */
 export class AdminAuth {
-  constructor(password, options = {}) {
+  constructor(password, { store } = {}) {
+    if (!store) throw new Error('AdminAuth requires a store');
     this.password = typeof password === 'string' ? password : '';
-    this.sessions = new Map(); // token -> expiresAt
-    this.attempts = new Map(); // ip -> { failures: number[], blockedUntil: number }
-    this.sweepTimer = setInterval(() => this.sweep(), 60_000);
-    this.sweepTimer.unref?.();
+    this.store = store;
   }
 
   get configured() {
     return this.password.length > 0;
   }
 
-  status(ip) {
-    const now = Date.now();
-    const rec = this.attempts.get(ip);
-    if (!rec) return { blocked: false, retryAfter: 0 };
-    if (rec.blockedUntil && rec.blockedUntil > now) {
-      return { blocked: true, retryAfter: Math.ceil((rec.blockedUntil - now) / 1000) };
-    }
-    if (rec.blockedUntil && rec.blockedUntil <= now) {
-      this.attempts.delete(ip);
-      return { blocked: false, retryAfter: 0 };
-    }
-    rec.failures = rec.failures.filter((t) => now - t < FAILURE_WINDOW_MS);
-    if (rec.failures.length === 0) {
-      this.attempts.delete(ip);
-      return { blocked: false, retryAfter: 0 };
+  _failureKey(ip) {
+    return failureKey(hashIp(ip));
+  }
+
+  _blockKey(ip) {
+    return `${this._failureKey(ip)}:block`;
+  }
+
+  async status(ip) {
+    const blockedUntil = Number((await this.store.get(this._blockKey(ip))) || 0);
+    if (blockedUntil > Date.now()) {
+      return {
+        blocked: true,
+        retryAfter: Math.max(1, Math.ceil((blockedUntil - Date.now()) / 1000)),
+      };
     }
     return { blocked: false, retryAfter: 0 };
   }
 
-  recordFailure(ip) {
-    const now = Date.now();
-    let rec = this.attempts.get(ip);
-    if (!rec) {
-      rec = { failures: [], blockedUntil: 0 };
-      this.attempts.set(ip, rec);
-    }
-    rec.failures = rec.failures.filter((t) => now - t < FAILURE_WINDOW_MS);
-    rec.failures.push(now);
-    if (rec.failures.length >= MAX_FAILURES) {
-      rec.blockedUntil = now + BLOCK_MS;
-      rec.failures = [];
+  async recordFailure(ip) {
+    const key = this._failureKey(ip);
+    const count = await this.store.incr(key, FAILURE_WINDOW_SECONDS);
+    if (count >= MAX_FAILURES) {
+      await this.store.set(
+        this._blockKey(ip),
+        String(Date.now() + FAILURE_WINDOW_MS),
+        FAILURE_WINDOW_SECONDS
+      );
+      await this.store.del(key);
       return true;
     }
     return false;
@@ -62,14 +65,14 @@ export class AdminAuth {
     return crypto.timingSafeEqual(a, b);
   }
 
-  login(ip, password) {
+  async login(ip, password) {
     if (!this.configured) {
       return {
         status: 503,
         error: 'ADMIN_PASSWORD is not configured on the server.',
       };
     }
-    const st = this.status(ip);
+    const st = await this.status(ip);
     if (st.blocked) {
       return {
         status: 429,
@@ -78,58 +81,34 @@ export class AdminAuth {
       };
     }
     if (!this.checkPassword(password)) {
-      const blocked = this.recordFailure(ip);
+      const blocked = await this.recordFailure(ip);
       if (blocked) {
         return {
           status: 429,
-          retryAfter: Math.ceil(BLOCK_MS / 1000),
+          retryAfter: FAILURE_WINDOW_SECONDS,
           error: 'Too many failed attempts. Try again later.',
         };
       }
       return { status: 401, error: 'Invalid password.' };
     }
 
-    this.attempts.delete(ip);
+    await this.store.del(this._failureKey(ip));
+    await this.store.del(this._blockKey(ip));
     const token = crypto.randomBytes(32).toString('hex');
-    this.sessions.set(token, Date.now() + SESSION_TTL_MS);
-    return { status: 200, token, maxAge: Math.floor(SESSION_TTL_MS / 1000) };
+    await this.store.set(sessionKey(token), '1', SESSION_TTL_SECONDS);
+    return { status: 200, token, maxAge: SESSION_TTL_SECONDS };
   }
 
-  validate(token) {
+  async validate(token) {
     if (!token) return false;
-    const expires = this.sessions.get(token);
-    if (!expires) return false;
-    if (expires <= Date.now()) {
-      this.sessions.delete(token);
-      return false;
-    }
-    return true;
+    return (await this.store.get(sessionKey(token))) === '1';
   }
 
-  logout(token) {
-    if (token) this.sessions.delete(token);
+  async logout(token) {
+    if (token) await this.store.del(sessionKey(token));
   }
 
-  sweep() {
-    const now = Date.now();
-    for (const [token, expires] of this.sessions) {
-      if (expires <= now) this.sessions.delete(token);
-    }
-    for (const [ip, rec] of this.attempts) {
-      if (rec.blockedUntil) {
-        if (rec.blockedUntil <= now) this.attempts.delete(ip);
-        continue;
-      }
-      rec.failures = rec.failures.filter((t) => now - t < FAILURE_WINDOW_MS);
-      if (rec.failures.length === 0) this.attempts.delete(ip);
-    }
-  }
-
-  destroy() {
-    clearInterval(this.sweepTimer);
-    this.sessions.clear();
-    this.attempts.clear();
-  }
+  async destroy() {}
 }
 
 export function parseCookies(header) {
@@ -140,15 +119,24 @@ export function parseCookies(header) {
     if (idx < 0) continue;
     const key = part.slice(0, idx).trim();
     const value = part.slice(idx + 1).trim();
-    if (key) out[key] = decodeURIComponent(value);
+    if (key) {
+      try {
+        out[key] = decodeURIComponent(value);
+      } catch {
+        out[key] = value;
+      }
+    }
   }
   return out;
 }
 
-export function sessionCookie(token, maxAgeSeconds) {
-  return `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAgeSeconds}`;
+export function sessionCookie(token, maxAgeSeconds, { secure = false } = {}) {
+  return (
+    `${COOKIE_NAME}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; ` +
+    `Max-Age=${maxAgeSeconds}${secure ? '; Secure' : ''}`
+  );
 }
 
-export function clearSessionCookie() {
-  return `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
+export function clearSessionCookie({ secure = false } = {}) {
+  return `${COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0${secure ? '; Secure' : ''}`;
 }

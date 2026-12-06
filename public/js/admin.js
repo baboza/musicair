@@ -18,7 +18,22 @@ let loading = false;
 
 init();
 
-function init() {
+async function init() {
+  try {
+    const sessionRes = await fetch('/api/admin/session', {
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+    });
+    const session = await sessionRes.json().catch(() => ({}));
+    if (!sessionRes.ok || !session.authed) {
+      location.replace('/login.html');
+      return;
+    }
+  } catch {
+    location.replace('/login.html');
+    return;
+  }
+
   if (!['today', '7d', '30d'].includes(range)) range = '7d';
   els.range.value = range;
   els.export.href = `/api/admin/export.csv?range=${range}`;

@@ -1,7 +1,7 @@
 {
   "name": "music-air",
-  "version": "1.1.0",
-  "description": "Music air — local peer-to-peer file and message sharing with metadata-only admin stats",
+  "version": "2.0.0",
+  "description": "Music air — serverless P2P file and message sharing with HTTP-polling signaling and metadata-only admin stats",
   "type": "module",
   "private": true,
   "engines": {
@@ -12,8 +12,5 @@
     "dev": "node --watch server/index.js",
     "test": "node --test test/*.test.js"
   },
-  "dependencies": {
-    "better-sqlite3": "^12.11.1",
-    "ws": "^8.23.1"
-  }
+  "dependencies": {}
 }

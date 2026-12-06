@@ -28,6 +28,9 @@ test('REQ-06: /admin serves only the login page without a session', async (t) =>
   const api = await fetch(`${srv.url}/api/admin/stats?range=7d`);
   assert.equal(api.status, 401);
 
+  const session = await fetch(`${srv.url}/api/admin/session`);
+  assert.deepEqual(await session.json(), { authed: false });
+
   const direct = await fetch(`${srv.url}/admin.html`, { redirect: 'manual' });
   assert.equal(direct.status, 302);
   assert.equal(direct.headers.get('location'), '/admin');
@@ -52,6 +55,9 @@ test('REQ-06: successful login sets a 12h HttpOnly SameSite=Lax cookie and unloc
   assert.match(await admin.text(), /id="daily-body"/);
   assert.equal(admin.headers.get('cache-control'), 'no-store, no-cache, must-revalidate, max-age=0');
 
+  const session = await fetch(`${srv.url}/api/admin/session`, { headers: { Cookie: cookie } });
+  assert.deepEqual(await session.json(), { authed: true });
+
   const stats = await fetch(`${srv.url}/api/admin/stats?range=7d`, {
     headers: { Cookie: cookie, Accept: 'application/json' },
   });
@@ -67,9 +73,16 @@ test('REQ-06: successful login sets a 12h HttpOnly SameSite=Lax cookie and unloc
   assert.equal(csv.status, 200);
   assert.match(csv.headers.get('content-type'), /text\/csv/);
   assert.match(await csv.text(), /^date,sessions,messages,files,bytes,failed/m);
+
+  // Logout clears the server-side session.
+  const logout = await fetch(`${srv.url}/api/admin/logout`, { method: 'POST', headers: { Cookie: cookie } });
+  assert.equal(logout.status, 200);
+  assert.match(logout.headers.get('set-cookie'), /Max-Age=0/);
+  const afterLogout = await fetch(`${srv.url}/api/admin/stats`, { headers: { Cookie: cookie } });
+  assert.equal(afterLogout.status, 401);
 });
 
-test('REQ-06: five wrong passwords block the IP with 429, and restart resets the counter', async (t) => {
+test('REQ-06: five wrong passwords block the IP with 429; a fresh store resets', async (t) => {
   const srv = await startTestServer();
   t.after(() => srv.close());
 
@@ -90,8 +103,8 @@ test('REQ-06: five wrong passwords block the IP with 429, and restart resets the
 
   const fresh = await startTestServer();
   t.after(() => fresh.close());
-  const afterRestart = await login(fresh, 'test123');
-  assert.equal(afterRestart.status, 200, 'rate-limit state is in memory and resets on restart');
+  const afterReset = await login(fresh, 'test123');
+  assert.equal(afterReset.status, 200, 'local in-memory store starts empty');
 });
 
 test('REQ-06: without ADMIN_PASSWORD the admin API refuses access', async (t) => {

@@ -1,58 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
-import os from 'node:os';
-import path from 'node:path';
-import Database from 'better-sqlite3';
+import { MemoryStore, STATS_TTL_SECONDS, STATS_KEY } from '../server/store.js';
 import { Stats, utcDay } from '../server/stats.js';
 
-function tempDbPath() {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'musicair-stats-'));
-  return { dir, dbPath: path.join(dir, 'stats.db') };
-}
+test('REQ-07: summary aggregates sessions, messages, files, failures and peaks', async () => {
+  const store = new MemoryStore();
+  const stats = new Stats(store);
 
-test('REQ-07: summary aggregates sessions, messages, files, failures and peaks', (t) => {
-  const { dir, dbPath } = tempDbPath();
-  const stats = new Stats(dbPath);
-  t.after(() => {
-    stats.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
+  await stats.startSession('session-1', 'Silver Fox', 'Chrome');
+  await stats.startSession('session-2', 'Ruby Koi', 'Firefox');
+  await stats.touchPeak(utcDay(), 2);
 
-  stats.startSession('session-1', 'Silver Fox', 'Chrome');
-  stats.startSession('session-2', 'Ruby Koi', 'Firefox');
-  stats.touchPeak(utcDay(), 2);
-
-  assert.equal(stats.recordEvent('session-1', { type: 'peer_connect', ok: true }), true);
-  assert.equal(stats.recordEvent('session-1', { type: 'peer_connect', ok: false, reason: 'ice-failed' }), true);
-  assert.equal(stats.recordEvent('session-1', { type: 'message_sent' }), true);
+  assert.equal(await stats.recordEvent('session-1', { type: 'peer_connect', ok: true }), true);
+  assert.equal(await stats.recordEvent('session-1', { type: 'peer_connect', ok: false, reason: 'ice-failed' }), true);
+  assert.equal(await stats.recordEvent('session-1', { type: 'message_sent' }), true);
   assert.equal(
-    stats.recordEvent('session-1', {
-      type: 'file_completed',
-      ok: true,
-      bytes: 1024,
-      durationMs: 500,
-      direction: 'out',
-    }),
+    await stats.recordEvent('session-1', { type: 'file_completed', ok: true, bytes: 1024, durationMs: 500, direction: 'out' }),
     true
   );
   assert.equal(
-    stats.recordEvent('session-2', {
-      type: 'file_completed',
-      ok: true,
-      bytes: 2048,
-      durationMs: 1500,
-      direction: 'out',
-    }),
+    await stats.recordEvent('session-2', { type: 'file_completed', ok: true, bytes: 2048, durationMs: 1500, direction: 'out' }),
     true
   );
-  assert.equal(
-    stats.recordEvent('session-2', { type: 'file_failed', ok: false, bytes: 100, reason: 'checksum', direction: 'out' }),
-    true
-  );
-  assert.equal(stats.recordEvent('session-2', { type: 'file_declined', ok: false, direction: 'in' }), true);
+  assert.equal(await stats.recordEvent('session-2', { type: 'file_failed', ok: false, bytes: 100, reason: 'checksum', direction: 'out' }), true);
+  assert.equal(await stats.recordEvent('session-2', { type: 'file_declined', ok: false, direction: 'in' }), true);
 
-  const summary = stats.summary(7);
+  const summary = await stats.summary(7);
   assert.equal(summary.totals.sessions, 2);
   assert.equal(summary.totals.peakPeers, 2);
   assert.equal(summary.totals.p2pOk, 1);
@@ -63,7 +36,6 @@ test('REQ-07: summary aggregates sessions, messages, files, failures and peaks',
   assert.equal(summary.totals.avgTransferMs, 1000);
   assert.equal(summary.totals.failed, 1);
   assert.equal(summary.totals.declined, 1);
-  // 2 completed / (2 completed + 1 failed + 1 declined) = 50%
   assert.equal(summary.totals.successRate, 50);
   assert.equal(summary.daily.length, 7);
   const today = summary.daily.at(-1);
@@ -73,102 +45,84 @@ test('REQ-07: summary aggregates sessions, messages, files, failures and peaks',
   assert.equal(today.files, 2);
   assert.equal(today.bytes, 3072);
   assert.equal(today.failed, 1);
+  assert.equal(today.peakPeers, 2);
 });
 
-test('REQ-08: schema stores metadata only and rejects unknown event types', (t) => {
-  const { dir, dbPath } = tempDbPath();
-  const stats = new Stats(dbPath);
-  t.after(() => {
-    stats.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
+test('REQ-08: stores metadata only, rejects unknown event types, ignores unknown fields', async () => {
+  const store = new MemoryStore();
+  const stats = new Stats(store);
 
-  const eventColumns = stats.db.prepare('PRAGMA table_info(events)').all().map((c) => c.name);
-  const sessionColumns = stats.db.prepare('PRAGMA table_info(sessions)').all().map((c) => c.name);
-  for (const forbidden of ['filename', 'file_name', 'ip', 'ip_address', 'message', 'text', 'content']) {
-    assert.equal(eventColumns.includes(forbidden), false, `events must not have ${forbidden}`);
-    assert.equal(sessionColumns.includes(forbidden), false, `sessions must not have ${forbidden}`);
+  assert.equal(await stats.recordEvent('s', { type: 'message_sent', text: 'do not store me' }), true);
+  assert.equal(await stats.recordEvent('s', { type: 'file_completed', filename: 'secret.pdf', bytes: 3 }), true);
+  assert.equal(await stats.recordEvent('s', { type: 'unknown_event' }), false);
+
+  const all = await store.hgetall(STATS_KEY);
+  const dump = JSON.stringify(all);
+  for (const forbidden of ['filename', 'file_name', 'ip', 'ip_address', 'text', 'content', 'do not store me', 'secret.pdf']) {
+    assert.ok(!dump.includes(forbidden), `must not store ${forbidden}`);
   }
+  assert.ok(!('filename' in all));
+  assert.ok(!('text' in all));
 
-  assert.equal(stats.recordEvent('s', { type: 'message_sent', text: 'do not store me' }), true);
-  assert.equal(stats.recordEvent('s', { type: 'file_completed', filename: 'secret.pdf', bytes: 3 }), true);
-  assert.equal(stats.recordEvent('s', { type: 'unknown_event' }), false);
+  await stats.recordEvent('s', { type: 'file_failed', reason: 'Bad<Thing> "here"', ok: false });
+  const after = JSON.stringify(await store.hgetall(STATS_KEY));
+  assert.ok(!after.includes('Bad'), 'failure reasons are not stored');
+  assert.ok(!after.includes('here'));
 
-  const rows = stats.db.prepare('SELECT * FROM events ORDER BY id').all();
-  assert.equal(rows.length, 2);
-  assert.equal('text' in rows[0], false);
-  assert.equal('filename' in rows[1], false);
-  assert.equal(rows[1].bytes, 3);
-
-  stats.recordEvent('s', { type: 'file_failed', reason: 'Bad<Thing> "here"', ok: false });
-  const reason = stats.db.prepare("SELECT reason FROM events WHERE type = 'file_failed'").get().reason;
-  assert.equal(reason, 'bad-thing---here-');
+  // Completed file bytes are stored as a numeric total; no other fields.
+  const summary = await stats.summary(1);
+  assert.equal(summary.totals.bytes, 3);
+  assert.equal(summary.totals.failed, 1);
 });
 
-test('REQ-08: retention deletes data older than 90 days', (t) => {
-  const { dir, dbPath } = tempDbPath();
-  const stats = new Stats(dbPath);
-  t.after(() => {
-    stats.close();
-    rmSync(dir, { recursive: true, force: true });
+test('REQ-08: retention removes days older than 90 and sets TTL on the hash', async () => {
+  const store = new MemoryStore();
+  const stats = new Stats(store);
+
+  await stats.recordEvent('s', { type: 'message_sent' });
+  const expires = store.expiry.get(STATS_KEY);
+  assert.ok(expires > Date.now() + 89 * 86_400_000, 'hash expires after ~90 days');
+
+  const old = '2020-01-01';
+  await store.hset(STATS_KEY, {
+    [`s:${old}`]: 1,
+    [`c:${old}:message_sent:1`]: 1,
+    [`p:${old}`]: 3,
+    [`pruned:${old}`]: 1,
   });
+  await stats.cleanup(90);
 
-  const old = new Date(Date.now() - 120 * 86_400_000).toISOString();
-  stats.db
-    .prepare('INSERT INTO events (session_id, type, ok, bytes, created_at) VALUES (?, ?, 1, 0, ?)')
-    .run('old', 'message_sent', old);
-  stats.db
-    .prepare('INSERT INTO sessions (id, device_name, browser, started_at) VALUES (?, ?, ?, ?)')
-    .run('old', 'Old Fox', 'Chrome', old);
-  stats.db.prepare('INSERT INTO daily_metrics (day, peak_peers) VALUES (?, ?)').run(old.slice(0, 10), 3);
-
-  assert.equal(stats.db.prepare('SELECT COUNT(*) AS c FROM events').get().c, 1);
-  stats.cleanup(90);
-  assert.equal(stats.db.prepare('SELECT COUNT(*) AS c FROM events').get().c, 0);
-  assert.equal(stats.db.prepare('SELECT COUNT(*) AS c FROM sessions').get().c, 0);
-  assert.equal(stats.db.prepare('SELECT COUNT(*) AS c FROM daily_metrics').get().c, 0);
+  const all = await store.hgetall(STATS_KEY);
+  assert.ok(!Object.keys(all).some((field) => field.includes(old)));
+  const summary = await stats.summary(30);
+  assert.ok(!summary.daily.some((row) => row.date === old));
 });
 
-test('EC-08: a locked SQLite database drops stats but does not throw', (t) => {
-  const { dir, dbPath } = tempDbPath();
-  const stats = new Stats(dbPath);
-  t.after(() => {
-    stats.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
+test('EC-08: a failing store drops stats but does not throw', async () => {
+  const failing = {
+    kind: 'memory',
+    async hincrbyMany() { throw new Error('redis down'); },
+    async hgetall() { return {}; },
+    async hget() { return null; },
+    async hset() { throw new Error('redis down'); },
+    async hdel() { return 0; },
+  };
+  const stats = new Stats(failing);
 
-  stats.startSession('s1', 'Lock Fox', 'Chrome');
-  const blocker = new Database(dbPath);
-  blocker.pragma('busy_timeout = 0');
-  blocker.exec('BEGIN EXCLUSIVE');
-
-  try {
-    const result = stats.recordEvent('s1', { type: 'message_sent' });
-    assert.equal(result, false, 'write should fail softly while the DB is locked');
-    assert.ok(stats.droppedEvents >= 1);
-  } finally {
-    blocker.exec('ROLLBACK');
-    blocker.close();
-  }
-
-  assert.equal(stats.recordEvent('s1', { type: 'message_sent' }), true);
-  assert.equal(stats.summary(1).totals.messages, 1);
+  const result = await stats.recordEvent('s1', { type: 'message_sent' });
+  assert.equal(result, false, 'write should fail softly');
+  assert.ok(stats.droppedEvents >= 1);
+  assert.equal(await stats.recordEvent('s1', { type: 'message_sent', text: 'x' }), false);
 });
 
-test('sessions end cleanly and stats survive a restart', async (t) => {
-  const { dir, dbPath } = tempDbPath();
-  const stats = new Stats(dbPath);
-  stats.startSession('s1', 'Silver Fox', 'Chrome');
-  stats.endSession('s1');
-  stats.recordEvent('s1', { type: 'message_sent' });
-  stats.close();
+test('sessions counted at join and stats survive a restart on the same store', async () => {
+  const store = new MemoryStore();
+  const stats = new Stats(store);
+  await stats.startSession('s1', 'Silver Fox', 'Chrome');
+  await stats.endSession('s1');
+  await stats.recordEvent('s1', { type: 'message_sent' });
 
-  const reopened = new Stats(dbPath);
-  t.after(() => {
-    reopened.close();
-    rmSync(dir, { recursive: true, force: true });
-  });
-  assert.equal(reopened.summary(1).totals.messages, 1);
-  const session = reopened.db.prepare('SELECT ended_at FROM sessions WHERE id = ?').get('s1');
-  assert.ok(session.ended_at);
+  const reopened = new Stats(store);
+  assert.equal((await reopened.summary(1)).totals.messages, 1);
+  assert.equal((await reopened.summary(1)).totals.sessions, 1);
 });

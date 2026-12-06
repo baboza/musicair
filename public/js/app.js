@@ -70,13 +70,24 @@ const LOSS_REASONS = new Set([
   'offer-failed',
 ]);
 
+const DEFAULT_ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }];
+const DEFAULT_POLL = { idleMs: 8000, handshakeMs: 700, peerTtlMs: 30000 };
+const JSON_HEADERS = { 'Content-Type': 'application/json', Accept: 'application/json' };
+
 const state = {
   selfId: uuid(),
   selfName: pick(ADJECTIVES) + ' ' + pick(ANIMALS),
-  ws: null,
-  wsStatus: 'connecting',
-  wsRetryTimer: null,
-  wsRetryDelay: 800,
+  config: {
+    iceServers: DEFAULT_ICE_SERVERS,
+    polling: { ...DEFAULT_POLL },
+  },
+  joined: false,
+  status: 'connecting',
+  joinTimer: null,
+  joinInFlight: null,
+  pollTimer: null,
+  pollInFlight: false,
+  signalActiveUntil: 0,
   peers: new Map(),
   activePeer: null,
   conversations: new Map(),
@@ -94,7 +105,6 @@ init();
 function init() {
   els.selfName.textContent = state.selfName;
   setStatus('connecting');
-  connectWS();
 
   els.chatClose.addEventListener('click', closeChat);
   els.composer.addEventListener('submit', onSendMessage);
@@ -114,75 +124,222 @@ function init() {
   });
   els.messages.addEventListener('click', onMessageClick);
   setupDragAndDrop();
-  window.addEventListener('pagehide', () => {
-    try {
-      state.ws?.close();
-    } catch {
-      /* ignore */
-    }
+
+  window.addEventListener('pagehide', leaveRoom);
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) resumeFromHidden();
+  });
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  loadConfig().finally(() => {
+    if (!document.hidden) joinRoom();
   });
 }
 
 /* ------------------------------------------------------------------ */
-/* WebSocket signaling                                                 */
+/* HTTP polling: join, presence, heartbeat and signals in one request  */
 /* ------------------------------------------------------------------ */
 
-function connectWS() {
-  clearTimeout(state.wsRetryTimer);
-  setStatus(state.wsStatus === 'online' ? 'reconnecting' : state.wsStatus === 'reconnecting' ? 'reconnecting' : 'connecting');
+function clampMs(value, fallback, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(Math.max(Math.round(n), min), max);
+}
 
-  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  let ws;
+async function loadConfig() {
   try {
-    ws = new WebSocket(`${proto}//${location.host}/ws`);
+    const res = await fetch('/api/config', { cache: 'no-store' });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (Array.isArray(data.iceServers) && data.iceServers.length) {
+      state.config.iceServers = data.iceServers;
+    }
+    const polling = data.polling || {};
+    state.config.polling = {
+      idleMs: clampMs(polling.idleMs, DEFAULT_POLL.idleMs, 6000, 60_000),
+      handshakeMs: clampMs(polling.handshakeMs, DEFAULT_POLL.handshakeMs, 400, 2000),
+      peerTtlMs: clampMs(polling.peerTtlMs, DEFAULT_POLL.peerTtlMs, 15_000, 180_000),
+    };
   } catch {
-    scheduleReconnect();
-    return;
+    /* defaults are enough to start */
   }
-  state.ws = ws;
-
-  ws.addEventListener('open', () => {
-    ws.send(JSON.stringify({ type: 'hello', peerId: state.selfId, deviceName: state.selfName }));
-  });
-
-  ws.addEventListener('message', (event) => {
-    if (typeof event.data !== 'string') return;
-    let msg;
-    try {
-      msg = JSON.parse(event.data);
-    } catch {
-      return;
-    }
-    handleServerMessage(msg);
-  });
-
-  ws.addEventListener('close', () => {
-    if (state.ws !== ws) return;
-    state.ws = null;
-    setStatus('reconnecting');
-    scheduleReconnect();
-  });
-
-  ws.addEventListener('error', () => {
-    try {
-      ws.close();
-    } catch {
-      /* ignore */
-    }
-  });
 }
 
-function scheduleReconnect() {
-  clearTimeout(state.wsRetryTimer);
-  // Keep retries quick and steady so tabs rejoin together after a server restart.
-  state.wsRetryTimer = setTimeout(connectWS, 1000);
+function scheduleJoin(delay = 1000) {
+  clearTimeout(state.joinTimer);
+  if (document.hidden) return;
+  state.joinTimer = setTimeout(() => {
+    state.joinTimer = null;
+    joinRoom();
+  }, delay);
+}
+
+function joinRoom() {
+  if (document.hidden) return Promise.resolve();
+  if (state.joinInFlight) return state.joinInFlight;
+  clearTimeout(state.joinTimer);
+  state.joinTimer = null;
+  if (state.status !== 'connecting') setStatus('reconnecting');
+
+  state.joinInFlight = (async () => {
+    const res = await fetch('/api/join', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      cache: 'no-store',
+      body: JSON.stringify({ peerId: state.selfId, name: state.selfName }),
+    });
+    if (!res.ok) throw new Error(`join ${res.status}`);
+    const data = await res.json();
+    if (typeof data.id === 'string' && data.id) state.selfId = data.id;
+
+    state.joined = true;
+    setStatus('online');
+    state.lastPeerList = Array.isArray(data.peers) ? data.peers : [];
+    state.peerGraceUntil = Date.now() + 6000;
+    reconcilePeers(state.lastPeerList, { graceMs: 6000 });
+    clearTimeout(state.peerGraceTimer);
+    state.peerGraceTimer = setTimeout(() => {
+      reconcilePeers(state.lastPeerList, { graceMs: 0 });
+    }, 6200);
+    if (data.pendingSignal) state.signalActiveUntil = Date.now() + 3000;
+    pollNow();
+  })()
+    .catch(() => {
+      state.joined = false;
+      setStatus('reconnecting');
+      scheduleJoin(1000);
+    })
+    .finally(() => {
+      state.joinInFlight = null;
+    });
+
+  return state.joinInFlight;
 }
 
 function setStatus(status) {
-  state.wsStatus = status;
+  state.status = status;
   const labels = { connecting: 'Connecting…', online: 'Online', reconnecting: 'Reconnecting…' };
   els.connStatusText.textContent = labels[status] || status;
   els.connStatus.className = `status status--${status}`;
+}
+
+function schedulePoll(delay) {
+  clearTimeout(state.pollTimer);
+  state.pollTimer = null;
+  if (document.hidden || !state.joined) return;
+  state.pollTimer = setTimeout(() => {
+    state.pollTimer = null;
+    pollNow();
+  }, Math.max(0, delay));
+}
+
+function stopPolling() {
+  clearTimeout(state.pollTimer);
+  state.pollTimer = null;
+}
+
+function pollNow() {
+  if (document.hidden || !state.joined || state.pollInFlight) return;
+  poll();
+}
+
+async function poll() {
+  state.pollInFlight = true;
+  try {
+    const res = await fetch('/api/poll', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      cache: 'no-store',
+      body: JSON.stringify({ peerId: state.selfId, name: state.selfName }),
+    });
+    if (document.hidden) return;
+    if (res.status === 404) {
+      state.joined = false;
+      setStatus('reconnecting');
+      scheduleJoin(0);
+      return;
+    }
+    if (!res.ok) throw new Error(`poll ${res.status}`);
+    const data = await res.json();
+    state.lastPeerList = Array.isArray(data.peers) ? data.peers : [];
+    reconcilePeers(state.lastPeerList, {
+      graceMs: Math.max(0, state.peerGraceUntil - Date.now()),
+    });
+    if (Array.isArray(data.signals) && data.signals.length) {
+      state.signalActiveUntil = Date.now() + 2500;
+      for (const msg of data.signals) handleServerMessage(msg);
+    }
+    if (state.status !== 'online') setStatus('online');
+  } catch {
+    if (!document.hidden) setStatus('reconnecting');
+  } finally {
+    state.pollInFlight = false;
+    if (state.joined && !document.hidden) {
+      schedulePoll(
+        signalingNeeded()
+          ? state.config.polling.handshakeMs
+          : state.config.polling.idleMs
+      );
+    }
+  }
+}
+
+function signalingNeeded() {
+  if (Date.now() < state.signalActiveUntil) return true;
+  for (const p of state.peers.values()) {
+    if (p.connecting) return true;
+    if (p.pc && (!p.dc || p.dc.readyState !== 'open')) return true;
+  }
+  return false;
+}
+
+function wakePolling() {
+  state.signalActiveUntil = Math.max(state.signalActiveUntil, Date.now() + 3000);
+  if (document.hidden || !state.joined || state.pollInFlight) return;
+  schedulePoll(0);
+}
+
+function reschedulePoll() {
+  if (document.hidden || !state.joined || state.pollInFlight) return;
+  schedulePoll(
+    signalingNeeded()
+      ? state.config.polling.handshakeMs
+      : state.config.polling.idleMs
+  );
+}
+
+function onVisibilityChange() {
+  if (document.hidden) {
+    stopPolling();
+    return;
+  }
+  if (!state.joined) joinRoom();
+  else pollNow();
+}
+
+function resumeFromHidden() {
+  if (document.hidden) return;
+  if (state.joined) pollNow();
+  else joinRoom();
+}
+
+function leaveRoom() {
+  clearTimeout(state.joinTimer);
+  stopPolling();
+  state.joinTimer = null;
+  if (!state.joined) return;
+  state.joined = false;
+  try {
+    fetch('/api/leave', {
+      method: 'POST',
+      headers: JSON_HEADERS,
+      cache: 'no-store',
+      keepalive: true,
+      body: JSON.stringify({ peerId: state.selfId }),
+    }).catch(() => {});
+  } catch {
+    /* best effort on unload */
+  }
 }
 
 function handleServerMessage(msg) {
@@ -190,16 +347,6 @@ function handleServerMessage(msg) {
   switch (msg.type) {
     case 'welcome':
       if (typeof msg.id === 'string') state.selfId = msg.id;
-      setStatus('online');
-      state.wsRetryDelay = 800;
-      els.selfName.textContent = state.selfName;
-      state.lastPeerList = Array.isArray(msg.peers) ? msg.peers : [];
-      state.peerGraceUntil = Date.now() + 6000;
-      reconcilePeers(state.lastPeerList, { graceMs: 6000 });
-      clearTimeout(state.peerGraceTimer);
-      state.peerGraceTimer = setTimeout(() => {
-        reconcilePeers(state.lastPeerList, { graceMs: 0 });
-      }, 6200);
       break;
     case 'peers':
       state.lastPeerList = Array.isArray(msg.peers) ? msg.peers : [];
@@ -208,12 +355,15 @@ function handleServerMessage(msg) {
       });
       break;
     case 'rtc-offer':
+      state.signalActiveUntil = Date.now() + 2500;
       handleOffer(msg.from, msg.payload).catch(() => {});
       break;
     case 'rtc-answer':
+      state.signalActiveUntil = Date.now() + 2500;
       handleAnswer(msg.from, msg.payload).catch(() => {});
       break;
     case 'rtc-ice':
+      state.signalActiveUntil = Date.now() + 2500;
       handleIce(msg.from, msg.payload).catch(() => {});
       break;
     default:
@@ -221,18 +371,30 @@ function handleServerMessage(msg) {
   }
 }
 
-function sendSignal(type, to, payload) {
-  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) throw new Error('Signaling is offline');
-  state.ws.send(JSON.stringify({ type, to, payload }));
+async function sendSignal(type, to, payload) {
+  if (!state.joined) throw new Error('Signaling is offline');
+  wakePolling();
+  const res = await fetch('/api/signal', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    cache: 'no-store',
+    body: JSON.stringify({ from: state.selfId, to, type, payload }),
+  });
+  if (res.status === 404) throw new Error('peer-offline');
+  if (!res.ok) throw new Error(`signal ${res.status}`);
 }
 
 function sendStat(event) {
-  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return;
-  try {
-    state.ws.send(JSON.stringify({ type: 'stat', event }));
-  } catch {
+  if (!state.joined) return;
+  fetch('/api/stat', {
+    method: 'POST',
+    headers: JSON_HEADERS,
+    cache: 'no-store',
+    keepalive: true,
+    body: JSON.stringify({ peerId: state.selfId, event }),
+  }).catch(() => {
     /* stats are best-effort */
-  }
+  });
 }
 
 /* ------------------------------------------------------------------ */
@@ -255,6 +417,11 @@ function reconcilePeers(list, { graceMs = 0 } = {}) {
       continue;
     }
     const p = state.peers.get(id);
+    if (p?.dc && p.dc.readyState === 'open') {
+      // A hidden tab stops presence polling by design. Keep its live
+      // DataChannel (and any in-flight transfer) until the channel closes.
+      continue;
+    }
     if (graceMs > 0 && p) {
       if (!p.removeTimer) {
         p.removeTimer = setTimeout(() => {
@@ -333,6 +500,7 @@ function removePeer(id, notify) {
   }
   renderPeers();
   updateChatState();
+  reschedulePoll();
 }
 
 function conversation(peerId) {
@@ -607,6 +775,7 @@ function ensureConnected(peerId) {
   if (p.dc && p.dc.readyState === 'open') return Promise.resolve(p);
   if (p.connecting) return p.connecting;
 
+  wakePolling();
   p.connecting = new Promise((resolve, reject) => {
     startOffer(p, resolve, reject);
   }).finally(() => {
@@ -637,7 +806,7 @@ function startOffer(p, resolve, reject) {
 
   let pc;
   try {
-    pc = new RTCPeerConnection({ iceServers: [] });
+    pc = new RTCPeerConnection({ iceServers: state.config.iceServers });
   } catch {
     reject(new Error('WebRTC is not available'));
     return;
@@ -650,11 +819,9 @@ function startOffer(p, resolve, reject) {
 
   pc.onicecandidate = (event) => {
     if (!event.candidate) return;
-    try {
-      sendSignal('rtc-ice', p.id, event.candidate.toJSON());
-    } catch {
+    sendSignal('rtc-ice', p.id, event.candidate.toJSON()).catch(() => {
       /* signaling offline */
-    }
+    });
   };
 
   pc.onconnectionstatechange = () => {
@@ -676,13 +843,15 @@ function startOffer(p, resolve, reject) {
 
   pc.createOffer()
     .then((offer) => pc.setLocalDescription(offer))
-    .then(() => {
+    .then(() =>
       sendSignal('rtc-offer', p.id, {
         type: pc.localDescription.type,
         sdp: pc.localDescription.sdp,
-      });
-    })
-    .catch(() => failConnection(p, 'offer-failed'));
+      })
+    )
+    .catch((err) =>
+      failConnection(p, err?.message === 'peer-offline' ? 'peer-offline' : 'offer-failed')
+    );
 }
 
 async function handleOffer(from, payload) {
@@ -712,18 +881,20 @@ async function handleOffer(from, payload) {
   }
 
   if (!p.pc) {
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    const pc = new RTCPeerConnection({ iceServers: state.config.iceServers });
     p.pc = pc;
     p.initiator = false;
     p.connected = false;
     p.remoteDescriptionSet = false;
+    clearTimeout(p.connectTimer);
+    p.connectTimer = setTimeout(() => {
+      if (!p.connected) failConnection(p, 'timeout');
+    }, CONNECT_TIMEOUT_MS);
     pc.onicecandidate = (event) => {
       if (!event.candidate) return;
-      try {
-        sendSignal('rtc-ice', p.id, event.candidate.toJSON());
-      } catch {
+      sendSignal('rtc-ice', p.id, event.candidate.toJSON()).catch(() => {
         /* signaling offline */
-      }
+      });
     };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === 'connected') {
@@ -758,7 +929,7 @@ async function handleOffer(from, payload) {
   sendSignal('rtc-answer', from, {
     type: p.pc.localDescription.type,
     sdp: p.pc.localDescription.sdp,
-  });
+  }).catch(() => failConnection(p, 'peer-offline'));
 }
 
 async function handleAnswer(from, payload) {
@@ -811,9 +982,11 @@ function wireDataChannel(p, dc) {
       p.statLogged = true;
       sendStat({ type: 'peer_connect', ok: true });
     }
+    state.signalActiveUntil = 0;
     updateChatState();
     renderPeers();
     processQueue(p.id);
+    reschedulePoll();
   };
 
   dc.onclose = () => {
@@ -884,6 +1057,7 @@ function failConnection(p, reason) {
 
   updateChatState();
   renderPeers();
+  reschedulePoll();
 }
 
 function sendControl(peerId, payload) {

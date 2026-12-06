@@ -1,13 +1,14 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import Database from 'better-sqlite3';
+import {
+  STATS_KEY,
+  STATS_RETENTION_DAYS,
+  STATS_TTL_SECONDS,
+} from './store.js';
 
 const DAY_MS = 86_400_000;
-const RETENTION_DAYS = 90;
 
 /**
  * Event types that may be stored. Anything else is rejected, so a client can
- * never sneak free-form data (a filename, a message body, an IP) into the DB
+ * never sneak free-form data (a filename, a message body, an IP) into Redis
  * through the stat channel.
  */
 export const EVENT_TYPES = new Set([
@@ -31,79 +32,136 @@ function clampInt(value, min, max) {
   return Math.min(Math.max(Math.round(n), min), max);
 }
 
-function sanitizeReason(reason) {
-  if (typeof reason !== 'string') return null;
-  const clean = reason.toLowerCase().replace(/[^a-z0-9_-]/g, '-').slice(0, 64);
-  return clean || null;
+function cutoffDay(days = STATS_RETENTION_DAYS) {
+  return utcDay(new Date(Date.now() - days * DAY_MS));
+}
+
+function fieldDay(field) {
+  let match = /^[scbdp]:(\d{4}-\d{2}-\d{2})/.exec(field);
+  if (!match) match = /^pruned:(\d{4}-\d{2}-\d{2})$/.exec(field);
+  return match ? match[1] : null;
+}
+
+/*
+ * Increment any number of daily counters in one command. The first write of a
+ * UTC day also prunes fields older than the retention window, so a single Redis
+ * hash can hold all history without a scheduled job.
+ */
+const STATS_INCR_SCRIPT = `
+local key = KEYS[1]
+local day = ARGV[1]
+local cutoff = ARGV[2]
+local ttl = tonumber(ARGV[3])
+for i = 4, #ARGV, 2 do
+  redis.call('HINCRBY', key, ARGV[i], ARGV[i + 1])
+end
+local marker = 'pruned:' .. day
+if redis.call('HSETNX', key, marker, '1') == 1 then
+  local fields = redis.call('HKEYS', key)
+  for _, f in ipairs(fields) do
+    local d = string.match(f, '^[scbdp]:(%d%d%d%d%-%d%d%-%d%d)')
+    if not d then d = string.match(f, '^pruned:(%d%d%d%d%-%d%d%-%d%d)$') end
+    if d and d < cutoff then redis.call('HDEL', key, f) end
+  end
+end
+redis.call('EXPIRE', key, ttl)
+return 1
+`;
+
+const STATS_PEAK_SCRIPT = `
+local key = KEYS[1]
+local field = ARGV[1]
+local n = tonumber(ARGV[2])
+local ttl = tonumber(ARGV[3])
+local current = tonumber(redis.call('HGET', key, field) or '0')
+if n > current then redis.call('HSET', key, field, n) end
+redis.call('EXPIRE', key, ttl)
+return 1
+`;
+
+const STATS_CLEANUP_SCRIPT = `
+local key = KEYS[1]
+local cutoff = ARGV[1]
+local fields = redis.call('HKEYS', key)
+local removed = 0
+for _, f in ipairs(fields) do
+  local d = string.match(f, '^[scbdp]:(%d%d%d%d%-%d%d%-%d%d)')
+  if not d then d = string.match(f, '^pruned:(%d%d%d%d%-%d%d%-%d%d)$') end
+  if d and d < cutoff then
+    redis.call('HDEL', key, f)
+    removed = removed + 1
+  end
+end
+return removed
+`;
+
+function parseMetricField(field) {
+  const match = /^([scbdp]):(\d{4}-\d{2}-\d{2})(?::(.+))?$/.exec(field);
+  if (!match) return null;
+  const kind = match[1];
+  const day = match[2];
+  const rest = match[3] || '';
+  if (kind === 's' || kind === 'p') return { kind, day, type: null, ok: null };
+  const idx = rest.lastIndexOf(':');
+  if (idx < 0) return null;
+  const type = rest.slice(0, idx);
+  const ok = rest.slice(idx + 1);
+  if (!EVENT_TYPES.has(type) || (ok !== '0' && ok !== '1')) return null;
+  return { kind, day, type, ok };
+}
+
+function emptySummary(days) {
+  const n = [1, 7, 30].includes(Number(days)) ? Number(days) : 7;
+  const today = utcDay();
+  const startDay = utcDay(new Date(Date.now() - (n - 1) * DAY_MS));
+  const daily = [];
+  for (let i = 0; i < n; i += 1) {
+    daily.push({
+      date: utcDay(new Date(Date.now() - (n - 1 - i) * DAY_MS)),
+      sessions: 0,
+      messages: 0,
+      files: 0,
+      bytes: 0,
+      failed: 0,
+      peakPeers: 0,
+    });
+  }
+  return {
+    rangeDays: n,
+    startDate: startDay,
+    endDate: today,
+    generatedAt: new Date().toISOString(),
+    totals: {
+      sessions: 0,
+      peakPeers: 0,
+      p2pOk: 0,
+      p2pFailed: 0,
+      messages: 0,
+      files: 0,
+      bytes: 0,
+      avgTransferMs: null,
+      failed: 0,
+      declined: 0,
+      cancelled: 0,
+      successRate: null,
+    },
+    daily,
+  };
 }
 
 export class Stats {
-  constructor(dbPath) {
-    if (dbPath !== ':memory:') {
-      fs.mkdirSync(path.dirname(path.resolve(dbPath)), { recursive: true });
-    }
-    this.db = new Database(dbPath);
-    this.db.pragma('journal_mode = WAL');
-    this.db.pragma('synchronous = NORMAL');
-    this.db.pragma('busy_timeout = 300');
-    this.db.exec(`
-      CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY,
-        device_name TEXT NOT NULL,
-        browser TEXT,
-        started_at TEXT NOT NULL,
-        ended_at TEXT
-      );
-      CREATE TABLE IF NOT EXISTS events (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        session_id TEXT,
-        type TEXT NOT NULL,
-        ok INTEGER NOT NULL DEFAULT 1,
-        bytes INTEGER NOT NULL DEFAULT 0,
-        duration_ms INTEGER,
-        direction TEXT,
-        reason TEXT,
-        created_at TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS daily_metrics (
-        day TEXT PRIMARY KEY,
-        peak_peers INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
-      CREATE INDEX IF NOT EXISTS idx_events_type ON events(type, created_at);
-      CREATE INDEX IF NOT EXISTS idx_sessions_started ON sessions(started_at);
-    `);
-
-    this.stmt = {
-      insertSession: this.db.prepare(
-        'INSERT INTO sessions (id, device_name, browser, started_at) VALUES (?, ?, ?, ?)'
-      ),
-      endSession: this.db.prepare(
-        'UPDATE sessions SET ended_at = ? WHERE id = ? AND ended_at IS NULL'
-      ),
-      insertEvent: this.db.prepare(
-        `INSERT INTO events (session_id, type, ok, bytes, duration_ms, direction, reason, created_at)
-         VALUES (@sessionId, @type, @ok, @bytes, @durationMs, @direction, @reason, @createdAt)`
-      ),
-      upsertPeak: this.db.prepare(
-        `INSERT INTO daily_metrics (day, peak_peers) VALUES (?, ?)
-         ON CONFLICT(day) DO UPDATE SET peak_peers = MAX(peak_peers, excluded.peak_peers)`
-      ),
-    };
-
+  constructor(store) {
+    if (!store) throw new Error('Stats requires a store');
+    this.store = store;
     this.droppedEvents = 0;
     this._lastDropLog = 0;
-    this.cleanup(RETENTION_DAYS);
+    this._memoryCleanupDay = '';
   }
 
-  startSession(id, deviceName, browser) {
+  async startSession() {
+    const day = utcDay();
     try {
-      this.stmt.insertSession.run(
-        String(id),
-        String(deviceName || 'Unknown').slice(0, 40),
-        String(browser || 'Other').slice(0, 20),
-        new Date().toISOString()
-      );
+      await this._incr([['s:' + day, 1]], day);
       return true;
     } catch (err) {
       this._drop('session', err);
@@ -111,39 +169,28 @@ export class Stats {
     }
   }
 
-  endSession(id) {
-    try {
-      this.stmt.endSession.run(new Date().toISOString(), String(id));
-      return true;
-    } catch (err) {
-      this._drop('session-end', err);
-      return false;
-    }
+  async endSession() {
+    // Sessions are counted at join time; there is no per-session row to close.
+    return true;
   }
 
-  recordEvent(sessionId, event) {
+  async recordEvent(sessionId, event) {
     if (!event || typeof event !== 'object') return false;
     const type = typeof event.type === 'string' ? event.type : '';
     if (!EVENT_TYPES.has(type)) return false;
 
     const ok = event.ok === false ? 0 : 1;
     const bytes = clampInt(event.bytes, 0, 1e15) ?? 0;
-    const durationMs = event.durationMs == null ? null : clampInt(event.durationMs, 0, 7 * DAY_MS);
-    const direction =
-      event.direction === 'in' || event.direction === 'out' ? event.direction : null;
-    const reason = sanitizeReason(event.reason);
+    const durationMs =
+      event.durationMs == null ? null : clampInt(event.durationMs, 0, 7 * DAY_MS);
+    const day = utcDay();
+
+    const entries = [[`c:${day}:${type}:${ok}`, 1]];
+    if (bytes > 0) entries.push([`b:${day}:${type}:${ok}`, bytes]);
+    if (durationMs != null) entries.push([`d:${day}:${type}:${ok}`, durationMs]);
 
     try {
-      this.stmt.insertEvent.run({
-        sessionId: sessionId == null ? null : String(sessionId),
-        type,
-        ok,
-        bytes,
-        durationMs,
-        direction,
-        reason,
-        createdAt: new Date().toISOString(),
-      });
+      await this._incr(entries, day);
       return true;
     } catch (err) {
       this._drop('event', err);
@@ -151,22 +198,34 @@ export class Stats {
     }
   }
 
-  touchPeak(day, count) {
+  async touchPeak(day, count) {
     const n = clampInt(count, 0, 10_000);
     if (!day || n == null) return;
+    const field = `p:${day}`;
     try {
-      this.stmt.upsertPeak.run(String(day), n);
+      if (this.store.kind === 'redis') {
+        await this.store.eval(STATS_PEAK_SCRIPT, [STATS_KEY], [
+          field,
+          n,
+          STATS_TTL_SECONDS,
+        ]);
+      } else {
+        const current = Number((await this.store.hget(STATS_KEY, field)) || 0);
+        if (n > current) await this.store.hset(STATS_KEY, { [field]: n }, STATS_TTL_SECONDS);
+      }
     } catch (err) {
       this._drop('peak', err);
     }
   }
 
-  cleanup(days = RETENTION_DAYS) {
-    const cutoff = new Date(Date.now() - days * DAY_MS).toISOString();
+  async cleanup(days = STATS_RETENTION_DAYS) {
+    const cutoff = cutoffDay(days);
     try {
-      this.db.prepare('DELETE FROM events WHERE created_at < ?').run(cutoff);
-      this.db.prepare('DELETE FROM sessions WHERE started_at < ?').run(cutoff);
-      this.db.prepare('DELETE FROM daily_metrics WHERE day < ?').run(cutoff.slice(0, 10));
+      if (this.store.kind === 'redis') {
+        await this.store.eval(STATS_CLEANUP_SCRIPT, [STATS_KEY], [cutoff]);
+      } else {
+        await this._cleanupMemory(cutoff);
+      }
     } catch (err) {
       this._drop('cleanup', err);
     }
@@ -174,80 +233,12 @@ export class Stats {
 
   /**
    * Aggregates for the admin dashboard. `days` is 1 (today), 7 or 30.
-   * Days are UTC calendar days; no IP, filename or message content exists here.
+   * Days are UTC calendar days. One HGETALL returns every range, which keeps
+   * the dashboard cheap on the Upstash free tier.
    */
-  summary(days = 7) {
+  async summary(days = 7) {
     const n = [1, 7, 30].includes(Number(days)) ? Number(days) : 7;
-    const today = utcDay();
-    const startDay = utcDay(new Date(Date.now() - (n - 1) * DAY_MS));
-    const startIso = `${startDay}T00:00:00.000Z`;
-
-    const sessionsTotal = this.db
-      .prepare('SELECT COUNT(*) AS c FROM sessions WHERE started_at >= ?')
-      .get(startIso).c;
-
-    const peakRow = this.db
-      .prepare('SELECT MAX(peak_peers) AS p FROM daily_metrics WHERE day >= ?')
-      .get(startDay);
-
-    const aggRows = this.db
-      .prepare(
-        `SELECT type, ok, COUNT(*) AS n, COALESCE(SUM(bytes), 0) AS b,
-                COALESCE(SUM(duration_ms), 0) AS d
-         FROM events WHERE created_at >= ?
-         GROUP BY type, ok`
-      )
-      .all(startIso);
-
-    const agg = new Map();
-    for (const row of aggRows) {
-      agg.set(`${row.type}:${row.ok}`, row);
-    }
-    const count = (type, ok = 1) => agg.get(`${type}:${ok}`)?.n ?? 0;
-    const sumBytes = (type, ok = 1) => agg.get(`${type}:${ok}`)?.b ?? 0;
-    const sumDuration = (type, ok = 1) => agg.get(`${type}:${ok}`)?.d ?? 0;
-
-    const messages = count('message_sent');
-    const completed = count('file_completed');
-    const failed = count('file_failed', 0);
-    const declined = count('file_declined', 0);
-    const cancelled = count('file_cancelled', 0);
-    const bytes = sumBytes('file_completed');
-    const denom = completed + failed + declined + cancelled;
-
-    const totals = {
-      sessions: sessionsTotal,
-      peakPeers: peakRow?.p ?? 0,
-      p2pOk: count('peer_connect', 1),
-      p2pFailed: count('peer_connect', 0),
-      messages,
-      files: completed,
-      bytes,
-      avgTransferMs: completed > 0 ? Math.round(sumDuration('file_completed') / completed) : null,
-      failed,
-      declined,
-      cancelled,
-      successRate: denom > 0 ? Math.round((completed / denom) * 1000) / 10 : null,
-    };
-
-    const eventDaily = this.db
-      .prepare(
-        `SELECT substr(created_at, 1, 10) AS day, type, ok, COUNT(*) AS n,
-                COALESCE(SUM(bytes), 0) AS b
-         FROM events WHERE created_at >= ?
-         GROUP BY day, type, ok`
-      )
-      .all(startIso);
-    const sessionDaily = this.db
-      .prepare(
-        `SELECT substr(started_at, 1, 10) AS day, COUNT(*) AS n
-         FROM sessions WHERE started_at >= ? GROUP BY day`
-      )
-      .all(startIso);
-    const peakDaily = this.db
-      .prepare('SELECT day, peak_peers FROM daily_metrics WHERE day >= ?')
-      .all(startDay);
-
+    const all = await this.store.hgetall(STATS_KEY);
     const rows = new Map();
     for (let i = 0; i < n; i += 1) {
       const date = utcDay(new Date(Date.now() - (n - 1 - i) * DAY_MS));
@@ -261,47 +252,116 @@ export class Stats {
         peakPeers: 0,
       });
     }
-    for (const s of sessionDaily) {
-      const row = rows.get(s.day);
-      if (row) row.sessions = s.n;
-    }
-    for (const p of peakDaily) {
-      const row = rows.get(p.day);
-      if (row) row.peakPeers = p.peak_peers;
-    }
-    for (const e of eventDaily) {
-      const row = rows.get(e.day);
-      if (!row) continue;
-      if (e.type === 'message_sent') row.messages += e.n;
-      if (e.type === 'file_completed') {
-        row.files += e.n;
-        row.bytes += e.b;
+
+    const agg = new Map();
+    const bump = (type, ok, field, value) => {
+      const key = `${type}:${ok}`;
+      let rec = agg.get(key);
+      if (!rec) {
+        rec = { count: 0, bytes: 0, duration: 0 };
+        agg.set(key, rec);
       }
-      if (e.type === 'file_failed') row.failed += e.n;
+      rec[field] += value;
+    };
+
+    for (const [field, raw] of Object.entries(all)) {
+      const parsed = parseMetricField(field);
+      if (!parsed) continue;
+      const value = Number(raw);
+      if (!Number.isFinite(value)) continue;
+      const row = rows.get(parsed.day);
+      if (parsed.kind === 's') {
+        if (row) row.sessions += value;
+        continue;
+      }
+      if (parsed.kind === 'p') {
+        if (row) row.peakPeers = Math.max(row.peakPeers, value);
+        continue;
+      }
+      if (!row) continue;
+      if (parsed.kind === 'c') bump(parsed.type, parsed.ok, 'count', value);
+      if (parsed.kind === 'b') bump(parsed.type, parsed.ok, 'bytes', value);
+      if (parsed.kind === 'd') bump(parsed.type, parsed.ok, 'duration', value);
+      if (parsed.kind === 'c') {
+        if (parsed.type === 'message_sent' && parsed.ok === '1') row.messages += value;
+        if (parsed.type === 'file_completed' && parsed.ok === '1') row.files += value;
+        if (parsed.type === 'file_failed' && parsed.ok === '0') row.failed += value;
+      }
+      if (parsed.kind === 'b' && parsed.type === 'file_completed' && parsed.ok === '1') {
+        row.bytes += value;
+      }
     }
+
+    const daily = [...rows.values()];
+    const count = (type, ok) => agg.get(`${type}:${ok}`)?.count ?? 0;
+    const bytes = (type, ok) => agg.get(`${type}:${ok}`)?.bytes ?? 0;
+    const duration = (type, ok) => agg.get(`${type}:${ok}`)?.duration ?? 0;
+
+    const sessions = daily.reduce((sum, row) => sum + row.sessions, 0);
+    const peakPeers = daily.reduce((max, row) => Math.max(max, row.peakPeers), 0);
+    const messages = count('message_sent', '1');
+    const files = count('file_completed', '1');
+    const totalBytes = bytes('file_completed', '1');
+    const failed = count('file_failed', '0');
+    const declined = count('file_declined', '0');
+    const cancelled = count('file_cancelled', '0');
+    const denom = files + failed + declined + cancelled;
 
     return {
       rangeDays: n,
-      startDate: startDay,
-      endDate: today,
+      startDate: daily[0].date,
+      endDate: daily.at(-1).date,
       generatedAt: new Date().toISOString(),
-      totals,
-      daily: [...rows.values()],
+      totals: {
+        sessions,
+        peakPeers,
+        p2pOk: count('peer_connect', '1'),
+        p2pFailed: count('peer_connect', '0'),
+        messages,
+        files,
+        bytes: totalBytes,
+        avgTransferMs:
+          files > 0 ? Math.round(duration('file_completed', '1') / files) : null,
+        failed,
+        declined,
+        cancelled,
+        successRate: denom > 0 ? Math.round((files / denom) * 1000) / 10 : null,
+      },
+      daily,
     };
   }
 
-  close() {
-    try {
-      this.db.close();
-    } catch {
-      /* already closed */
+  close() {}
+
+  async _incr(entries, day) {
+    const cutoff = cutoffDay();
+    if (this.store.kind === 'redis') {
+      const args = [day, cutoff, STATS_TTL_SECONDS];
+      for (const [field, value] of entries) args.push(field, value);
+      await this.store.eval(STATS_INCR_SCRIPT, [STATS_KEY], args);
+      return;
     }
+
+    await this.store.hincrbyMany(STATS_KEY, entries, STATS_TTL_SECONDS);
+    if (this._memoryCleanupDay !== day) {
+      this._memoryCleanupDay = day;
+      await this._cleanupMemory(cutoff);
+    }
+  }
+
+  async _cleanupMemory(cutoff) {
+    const all = await this.store.hgetall(STATS_KEY);
+    const old = Object.keys(all).filter((field) => {
+      const day = fieldDay(field);
+      return day && day < cutoff;
+    });
+    if (old.length) await this.store.hdel(STATS_KEY, ...old);
   }
 
   _drop(where, err) {
     this.droppedEvents += 1;
     const now = Date.now();
-    // Log at most once a minute so a locked DB cannot spam the console.
+    // Log at most once a minute so a Redis hiccup cannot spam the console.
     if (now - this._lastDropLog > 60_000) {
       this._lastDropLog = now;
       console.warn(`[stats] dropped ${where}: ${err?.message || err}`);
@@ -313,35 +373,15 @@ export class NoopStats {
   constructor() {
     this.disabled = true;
   }
-  startSession() {}
-  endSession() {}
-  recordEvent() {
+  async startSession() {}
+  async endSession() {}
+  async recordEvent() {
     return false;
   }
-  touchPeak() {}
-  cleanup() {}
-  summary(days = 7) {
-    return {
-      rangeDays: days,
-      startDate: utcDay(),
-      endDate: utcDay(),
-      generatedAt: new Date().toISOString(),
-      totals: {
-        sessions: 0,
-        peakPeers: 0,
-        p2pOk: 0,
-        p2pFailed: 0,
-        messages: 0,
-        files: 0,
-        bytes: 0,
-        avgTransferMs: null,
-        failed: 0,
-        declined: 0,
-        cancelled: 0,
-        successRate: null,
-      },
-      daily: [],
-    };
+  async touchPeak() {}
+  async cleanup() {}
+  async summary(days = 7) {
+    return emptySummary(days);
   }
   close() {}
 }
