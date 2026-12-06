@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in — Music air admin</title>
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/css/admin.css">
+</head>
+<body class="admin-body login-body">
+  <main class="login-wrap">
+    <form id="login-form" class="login-card" autocomplete="on">
+      <div class="login-brand">
+        <span class="login-mark" aria-hidden="true">
+          <svg viewBox="0 0 40 40" width="40" height="40" fill="none">
+            <circle cx="20" cy="20" r="17" stroke="currentColor" stroke-width="2" opacity=".45"/>
+            <circle cx="20" cy="20" r="10" stroke="currentColor" stroke-width="2" opacity=".75"/>
+            <circle cx="20" cy="20" r="3.2" fill="currentColor"/>
+            <path d="M20 3v6M20 31v6M3 20h6M31 20h6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+        </span>
+        <div>
+          <h1>Music air <span class="badge">Admin</span></h1>
+          <p>Usage statistics — metadata only.</p>
+        </div>
+      </div>
+
+      <label class="field">
+        <span>Password</span>
+        <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+      </label>
+
+      <button id="login-btn" class="btn btn--primary btn--block" type="submit">Sign in</button>
+      <p id="login-error" class="form-error" role="alert" hidden></p>
+      <p class="login-foot">The password comes from <code>ADMIN_PASSWORD</code> on the server.</p>
+    </form>
+  </main>
+  <script type="module" src="/js/login.js"></script>
+</body>
+</html>

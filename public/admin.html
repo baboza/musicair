@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Admin — Music air</title>
+  <meta name="robots" content="noindex, nofollow">
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/css/admin.css">
+</head>
+<body class="admin-body">
+  <header class="admin-top">
+    <div class="admin-brand">
+      <span class="admin-mark" aria-hidden="true">
+        <svg viewBox="0 0 40 40" width="32" height="32" fill="none">
+          <circle cx="20" cy="20" r="17" stroke="currentColor" stroke-width="2" opacity=".45"/>
+          <circle cx="20" cy="20" r="10" stroke="currentColor" stroke-width="2" opacity=".75"/>
+          <circle cx="20" cy="20" r="3.2" fill="currentColor"/>
+        </svg>
+      </span>
+      <h1>Music air <span class="badge">Admin</span></h1>
+    </div>
+    <div class="admin-actions">
+      <label class="range-label" for="range">Range</label>
+      <select id="range" class="select">
+        <option value="today">Today</option>
+        <option value="7d" selected>7 days</option>
+        <option value="30d">30 days</option>
+      </select>
+      <button id="refresh" class="btn" type="button">Refresh</button>
+      <a id="export" class="btn" href="/api/admin/export.csv?range=7d" download>Export CSV</a>
+      <button id="logout" class="btn btn--ghost" type="button">Log out</button>
+    </div>
+  </header>
+
+  <main class="admin-main">
+    <p id="error" class="form-error" role="alert" hidden></p>
+    <section id="cards" class="cards" aria-label="Summary"></section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Daily activity</h2>
+        <div class="legend">
+          <span><i class="dot dot--messages"></i> Messages</span>
+          <span><i class="dot dot--files"></i> Files</span>
+        </div>
+      </div>
+      <div id="chart" class="chart" role="img" aria-label="Messages and files per day"></div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>Daily breakdown</h2>
+        <span class="muted">UTC days</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Date</th>
+              <th scope="col" class="num">Sessions</th>
+              <th scope="col" class="num">Messages</th>
+              <th scope="col" class="num">Files</th>
+              <th scope="col" class="num">Bytes</th>
+              <th scope="col" class="num">Failed</th>
+            </tr>
+          </thead>
+          <tbody id="daily-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <p id="updated" class="updated"></p>
+  </main>
+  <script type="module" src="/js/admin.js"></script>
+</body>
+</html>
