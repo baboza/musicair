@@ -247,7 +247,18 @@ export function createApi(options = {}) {
   async function handle(request) {
     const method = String(request.method || 'GET').toUpperCase();
     const readMethod = method === 'HEAD' ? 'GET' : method;
-    const pathname = request.pathname || '/';
+    let pathname = String(request.pathname || '/');
+    // Admin sub-routes are served by flat functions (see api/) whose route
+    // names are flat, e.g. /api/adminLogin. Accept both spellings.
+    const ADMIN_ROUTE_ALIASES = {
+      '/api/admin/login': '/api/adminLogin',
+      '/api/admin/logout': '/api/adminLogout',
+      '/api/admin/session': '/api/adminSession',
+      '/api/admin/stats': '/api/adminStats',
+      '/api/admin/export.csv': '/api/adminExport',
+    };
+    const route = ADMIN_ROUTE_ALIASES[pathname] || pathname;
+    if (route !== pathname) pathname = route;
     const headers = normalizeHeaders(request.headers);
     const secure =
       request.secure === true ||
@@ -453,7 +464,7 @@ export function createApi(options = {}) {
         return json(200, { ok: true, recorded });
       }
 
-      if (pathname === '/api/admin/login') {
+      if (pathname === '/api/adminLogin') {
         if (readMethod !== 'POST') return methodNotAllowed('POST');
         const ip = request.ip || 'unknown';
         const result = await auth.login(
@@ -474,7 +485,7 @@ export function createApi(options = {}) {
         return json(result.status, { error: result.error }, extra);
       }
 
-      if (pathname === '/api/admin/logout') {
+      if (pathname === '/api/adminLogout') {
         if (readMethod !== 'POST') return methodNotAllowed('POST');
         const token = parseCookies(headers.cookie || '')[COOKIE_NAME];
         await auth.logout(token);
@@ -485,14 +496,14 @@ export function createApi(options = {}) {
         );
       }
 
-      if (pathname === '/api/admin/session') {
+      if (pathname === '/api/adminSession') {
         if (readMethod !== 'GET') return methodNotAllowed('GET');
         const token = parseCookies(headers.cookie || '')[COOKIE_NAME];
         const authed = await auth.validate(token);
         return json(200, { authed });
       }
 
-      if (pathname === '/api/admin/stats') {
+      if (pathname === '/api/adminStats') {
         if (readMethod !== 'GET') return methodNotAllowed('GET');
         const token = parseCookies(headers.cookie || '')[COOKIE_NAME];
         if (!(await auth.validate(token))) {
@@ -507,7 +518,7 @@ export function createApi(options = {}) {
         }
       }
 
-      if (pathname === '/api/admin/export.csv') {
+      if (pathname === '/api/adminExport') {
         if (readMethod !== 'GET') return methodNotAllowed('GET');
         const token = parseCookies(headers.cookie || '')[COOKIE_NAME];
         if (!(await auth.validate(token))) {

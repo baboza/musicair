@@ -2,7 +2,12 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "rewrites": [
     { "source": "/admin", "destination": "/api/admin-page" },
-    { "source": "/admin/", "destination": "/api/admin-page" }
+    { "source": "/admin/", "destination": "/api/admin-page" },
+    { "source": "/api/admin/login", "destination": "/api/adminLogin" },
+    { "source": "/api/admin/logout", "destination": "/api/adminLogout" },
+    { "source": "/api/admin/session", "destination": "/api/adminSession" },
+    { "source": "/api/admin/stats", "destination": "/api/adminStats" },
+    { "source": "/api/admin/export.csv", "destination": "/api/adminExport" }
   ],
   "headers": [
     {
